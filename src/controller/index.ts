@@ -30,7 +30,11 @@ const CreateUser = async (req: Request, res: Response) => {
       id: `u${count + 1}`
     })
 
-    return res.status(201).json({ "message": "user is created" , user});
+    return res.status(201).json({
+      email: user.email,
+      name: user.name,
+      id: user.id
+    });
 
   } catch (error) {
     console.log(error)
@@ -75,12 +79,18 @@ const createConnection = async (req: Request, res: Response) => {
     const cnt = await ConnectionModel.countDocuments();
 
     //create connection
-    await ConnectionModel.create({
+    const createdConnection = await ConnectionModel.create({
       fromUserId, toUserId,
       id: `c${cnt + 1}`
     })
 
-    return res.status(201).json({ "message": "connection is created" });
+    return res.status(201).json(
+      {
+        "id": createdConnection.id,
+        "fromUserId": createdConnection.fromUserId,
+        "toUserId": createdConnection.toUserId
+      }
+    );
   } catch (error) {
     console.log(error)
     return res.status(500).json({ "error": "INTERNAL_ERROR", "message": "Something went wrong, please try again" })
@@ -92,7 +102,7 @@ const performActionConnection = async (req: Request, res: Response) => {
   try {
     const fromUserId = req.fromUserId;
     const { connectionId, action } = req.body;
-  console.log(connectionId, action)
+    console.log(connectionId, action)
     if (!connectionId || !action) {
       return res.status(400).json({ "error": "VALIDATION_ERROR", "message": "connectionId and action are required" })
     }
@@ -101,15 +111,19 @@ const performActionConnection = async (req: Request, res: Response) => {
       return res.status(400).json({ "error": "VALIDATION_ERROR", "message": "action must be either ACCEPT or REJECT" })
     }
 
-    //     400 { "error": "INVALID_STATUS", "message": "Only pending connection requests can be responded to" }
-    // 403 { "error": "NOT_AUTHORIZED", "message": "Only the receiver of the connection request can respond to it" }
-
     //isexists
     const connectionIsExists = await ConnectionModel.findOne({ id: connectionId.toString() });
-    console.log(connectionIsExists, "exists")
     if (!connectionIsExists) {
       return res.status(404).json({ "error": "CONNECTION_NOT_FOUND", "message": "No connection request found with id c1" })
     }
+    if (connectionIsExists.action != null) {
+      return res.status(400).json({ "error": "INVALID_STATUS", "message": "Only pending connection requests can be responded to" })
+    }
+
+    if (fromUserId == connectionIsExists.fromUserId) {
+      return res.status(403).json({ "error": "NOT_AUTHORIZED", "message": "Only the receiver of the connection request can respond to it" })
+    }
+
 
     //add action
     const updatedConnection = await ConnectionModel.findOneAndUpdate(
@@ -124,7 +138,16 @@ const performActionConnection = async (req: Request, res: Response) => {
       }
     )
 
-    return res.status(200).json(updatedConnection);
+    return res.status(200).json(
+      {
+        "id": updatedConnection?.id,
+        "fromUserId": updatedConnection?.fromUserId,
+        "toUserId": updatedConnection?.toUserId,
+        "status": `${updatedConnection?.action}ED`,
+        "createdAt": updatedConnection?.createdAt,
+        "acceptedAt": updatedConnection?.updatedAt
+      }
+    );
 
   } catch (error) {
     console.log(error)
@@ -162,11 +185,21 @@ const createRate = async (req: Request, res: Response) => {
       user: fromUserId
     })
 
-    return res.status(200).json({ "success": true, "message": "Rate created successfully" });
+    return res.status(201).json({ "success": true, "message": "Rate created successfully" });
   } catch (error) {
     console.log(error)
     return res.status(500).json({ "error": "INTERNAL_ERROR", "message": "Something went wrong, please try again" })
   }
+}
+
+//interface type
+interface IRoute{
+  fromUserId: String,
+  toUserId: String,
+  via: String | null,
+  price: Number,
+  currency: String,
+  transitDays: Number
 }
 
 //search a rate
@@ -179,7 +212,15 @@ const searchRate = async (req: Request, res: Response) => {
       return res.status(400).json({ "error": "VALIDATION_ERROR", "message": "fromLocation, toLocation and date are all required" })
     }
 
-    const routes = [];
+    const routes:Array<IRoute> = [];
+    //get connection
+    const connectionsWithFromId = await ConnectionModel.find({
+      fromUserId,
+      action : "ACCEPT"
+    })
+
+    const connectedUsers = connectionsWithFromId.map(connection => connection.toUserId);
+
     //direct routest A-B
     const directRoutes = await RateModel.find({
       validFrom: {
@@ -188,14 +229,41 @@ const searchRate = async (req: Request, res: Response) => {
       validTo: {
         $gte: date
       },
-      type: 'SELL',
-      user: {
-        $ne: fromUserId
-      },
-      fromLocation, toLocation
+      fromLocation, toLocation,
+      $or: [
+        {
+          $and: [
+            { type: "BUY" },
+            { user: fromUserId }
+          ]
+        },
+        {
+          $and: [
+            { type: "SELL" },
+            {
+              user: {
+                $in: connectedUsers
+              }
+            }
+          ]
+        }
+      ]
     })
 
-    routes.push(directRoutes);
+    const modifyRoutes = directRoutes.map((route) => {
+      const obj = route.toObject();
+      return {
+        fromUserId: fromUserId,
+        toUserId: obj.user,
+        fromLocation:fromLocation ?? "", toLocation: toLocation ?? "",
+        via: null,
+        price: obj.price,
+        currency: obj.currency,
+        transitDays: obj.transitDays
+      }
+    })
+
+    routes.push(...modifyRoutes as IRoute[]);
 
     //A-X and X-B
     const xroutes = await RateModel.find({
@@ -205,15 +273,33 @@ const searchRate = async (req: Request, res: Response) => {
       validTo: {
         $gte: date
       },
-      type: 'SELL',
-      user: {
-        $ne: fromUserId
+      fromLocation,
+      toLocation: {
+        $ne: toLocation
       },
-      fromLocation
+      $or: [
+        {
+          $and: [
+            { type: "BUY" },
+            { user: fromUserId }
+          ]
+        },
+        {
+          $and: [
+            { type: "SELL" },
+            {
+              user: {
+                $in: connectedUsers
+              }
+            }
+          ]
+        }
+      ]
     })
 
-    //tolocations
-    xroutes.forEach(async (route) => {
+
+    // //tolocations
+    const data = xroutes.map(async (route) => {
       const newf = route.toLocation;
 
       //find 
@@ -225,20 +311,60 @@ const searchRate = async (req: Request, res: Response) => {
           $gte: date
         },
         type: 'SELL',
-        user: {
-          $ne: fromUserId
-        },
+
         fromLocation: newf,
-        toLocation
+        toLocation,
+        $or: [
+          {
+            $and: [
+              { type: "BUY" },
+              { user: fromUserId }
+            ]
+          },
+          {
+            $and: [
+              { type: "SELL" },
+              {
+                user: {
+                  $in: connectedUsers
+                }
+              }
+            ]
+          }
+        ]
       })
 
-      if (nroute) {
-        routes.push(nroute)
+      if (nroute.length === 0) {
+        return [];
       }
-    })
+
+
+      const pobj = route.toObject();
+
+      //loop on get data
+      const mdata = nroute.map((nr) => {
+        const obj = nr.toObject();
+        return {
+          fromUserId: fromUserId,
+          toUserId: obj.user,
+          via: obj.fromLocation,
+          price: obj.price + pobj.price,
+          currency: obj.currency,
+          transitDays: obj.transitDays + pobj.transitDays,
+        }
+      })
+      return mdata;
+
+    });
+
+    const fdata = (await Promise.all(data)).flat();
+    console.log(fdata)
+    routes.push(...fdata as IRoute[]);
+  
+
 
     return res.status(200).json({
-      result: routes
+      results: routes.length == 1 ? routes[0] : routes
     })
 
   } catch (error) {
